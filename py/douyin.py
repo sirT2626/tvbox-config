@@ -132,6 +132,7 @@ def _unpack(vid):
 
 class Spider(_Base):
     _CACHE = {}
+    _PAGE_SEEN = {}
 
     def getName(self):
         return "抖音直播"
@@ -389,8 +390,28 @@ class Spider(_Base):
         real_tid = sub if (tid == "4_103" and sub) else (tid if tid in CAT_NAMES else "4_103")
         # 单分类走官网 offset 真分页：offset=0/15/30...，每页约 15 个
         offset = (pg - 1) * 15
+        # offset 翻页相邻页会重叠 2~3 个，这里做跨页去重，避免「翻页内容一样」
+        if pg <= 1:
+            self._PAGE_SEEN[real_tid] = set()
+        seen = self._PAGE_SEEN.setdefault(real_tid, set())
         rooms = self._fetch_cat(real_tid, offset)
-        rooms = self._sorted(rooms, sort)
+        fresh, got = [], set()
+        for r in rooms:
+            if r["rid"] not in seen and r["rid"] not in got:
+                got.add(r["rid"])
+                fresh.append(r)
+        # 本页去重后太少就顺手补下一页，保证每页有货
+        extra = offset + 15
+        tries = 0
+        while len(fresh) < 10 and tries < 2:
+            for r in self._fetch_cat(real_tid, extra):
+                if r["rid"] not in seen and r["rid"] not in got:
+                    got.add(r["rid"])
+                    fresh.append(r)
+            extra += 15
+            tries += 1
+        seen.update(got)
+        rooms = self._sorted(fresh, sort)
         vod = [self._card(r, tid) for r in rooms]
         # 本页还有货就允许多翻一页，翻到空页即停
         pagecount = pg + 1 if len(rooms) >= 10 else pg
@@ -423,10 +444,12 @@ class Spider(_Base):
         if users:
             remarks = "%s 人在看" % users
         lines = []
-        if hls:
-            lines.append("HLS$" + _pack(rid, title, cover, hls, flv))
+        # FLV 放第一条：直播流没有总时长，播放器显示 0；
+        # HLS 是 master playlist（只有 STREAM-INF 没有分片），部分播放器会当成点播一直累加时长
         if flv:
             lines.append("FLV$" + _pack(rid, title, cover, hls, flv))
+        if hls:
+            lines.append("HLS$" + _pack(rid, title, cover, hls, flv))
         if not lines:
             lines.append("直播$" + vid)
         video = {
@@ -452,7 +475,12 @@ class Spider(_Base):
                 hls = d["hls"]
             if d.get("flv"):
                 flv = d["flv"]
-        url = flv if (str(flag).upper() == "FLV" and flv) else (hls or flv)
+        flag_up = str(flag).upper()
+        if flag_up == "HLS":
+            url = hls or flv
+        else:
+            # 默认 FLV：纯直播流，播放器总时长为 0，不会像 HLS master 那样越播越长
+            url = flv or hls
         if not url:
             return {"parse": 0, "playUrl": "", "url": "", "header": ""}
         header = {"User-Agent": UA, "Referer": SITE + "/", "Origin": SITE}
