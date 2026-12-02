@@ -252,18 +252,21 @@ class Spider(_Base):
         return {"nick": nick, "users": users, "hls": hls, "flv": flv, "live": bool(hls or flv)}
 
     # ---------- 聚合与缓存 ----------
-    def _fetch_cat(self, tid):
+    def _fetch_cat(self, tid, offset=0):
+        key = tid if not offset else "%s@%d" % (tid, offset)
         now = time.time()
-        hit = self._CACHE.get(tid)
+        hit = self._CACHE.get(key)
         if hit and now - hit[0] < CACHE_TTL:
             return hit[1]
         url = SITE + "/categorynew/" + tid
+        if offset:
+            url += "?offset=%d" % offset
         rooms = self._rooms(self._get(url, retry=1))
-        if not rooms:
+        if not rooms and not offset:
             # 分类页偶发空数据时退回通用分类
             rooms = self._rooms(self._get(SITE + "/category/1", retry=1))
         if rooms:
-            self._CACHE[tid] = (now, rooms)
+            self._CACHE[key] = (now, rooms)
         return rooms
 
     def _fetch_cat_bare(self, tid):
@@ -374,20 +377,25 @@ class Spider(_Base):
             sort = extend.get("sort", "")
             sub = extend.get("sub", "")
         if tid == "all":
+            # 「全部」= 各分类首屏聚合，总量固定，本地分页
             rooms = self._all_rooms()
-        elif tid == "4_103" and sub:
-            # 游戏二级分类（王者荣耀/英雄联盟等）
-            rooms = self._fetch_cat(sub)
-        else:
-            rooms = self._fetch_cat(tid if tid in CAT_NAMES else "4_103")
+            total = len(rooms)
+            start = (pg - 1) * PAGE_SIZE
+            page = rooms[start:start + PAGE_SIZE] if start < total else []
+            pagecount = (total + PAGE_SIZE - 1) // PAGE_SIZE if total else 1
+            return {"list": [self._card(r, tid) for r in page], "page": pg,
+                    "pagecount": pagecount, "limit": PAGE_SIZE, "total": total}
+
+        real_tid = sub if (tid == "4_103" and sub) else (tid if tid in CAT_NAMES else "4_103")
+        # 单分类走官网 offset 真分页：offset=0/15/30...，每页约 15 个
+        offset = (pg - 1) * 15
+        rooms = self._fetch_cat(real_tid, offset)
         rooms = self._sorted(rooms, sort)
-        total = len(rooms)
-        start = (pg - 1) * PAGE_SIZE
-        page = rooms[start:start + PAGE_SIZE] if start < total else []
-        pagecount = (total + PAGE_SIZE - 1) // PAGE_SIZE if total else 1
-        vod = [self._card(r, tid) for r in page]
+        vod = [self._card(r, tid) for r in rooms]
+        # 本页还有货就允许多翻一页，翻到空页即停
+        pagecount = pg + 1 if len(rooms) >= 10 else pg
         return {"list": vod, "page": pg, "pagecount": pagecount,
-                "limit": PAGE_SIZE, "total": total}
+                "limit": len(vod), "total": 0}
 
     def detailContent(self, ids):
         vid = ids[0] if isinstance(ids, list) and ids else str(ids)
