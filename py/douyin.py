@@ -56,6 +56,17 @@ CATS = [
     ("4_108", "运动"),
 ]
 CAT_NAMES = dict(CATS)
+# 游戏分类下的二级分类（其它一级分类页面没有子分类入口）
+GAME_SUBS = [
+    ("4_103_1_1010045", "王者荣耀"),
+    ("4_103_1_1010014", "英雄联盟"),
+    ("4_103_1_1010032", "和平精英"),
+    ("4_103_1_1010026", "绝地求生"),
+    ("4_103_1_1010017", "无畏契约"),
+    ("4_103_1_1011032", "三角洲行动"),
+    ("4_103_1_1010042", "火影忍者手游"),
+    ("4_103_1_1010146", "QQ飞车端游"),
+]
 PAGE_SIZE = 20
 CACHE_TTL = 300
 
@@ -255,14 +266,46 @@ class Spider(_Base):
             self._CACHE[tid] = (now, rooms)
         return rooms
 
+    def _fetch_cat_bare(self, tid):
+        """独立请求（线程安全），供「全部」并发聚合用"""
+        now = time.time()
+        hit = self._CACHE.get(tid)
+        if hit and now - hit[0] < CACHE_TTL:
+            return hit[1]
+        if rq is None:
+            return []
+        url = SITE + "/categorynew/" + tid
+        try:
+            r = rq.get(url, headers={
+                "User-Agent": UA,
+                "Referer": SITE + "/",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+            }, timeout=15, verify=False)
+            rooms = self._rooms(r.text) if r.status_code == 200 else []
+        except Exception:
+            rooms = []
+        if rooms:
+            self._CACHE[tid] = (now, rooms)
+        return rooms
+
     def _all_rooms(self):
         now = time.time()
         hit = self._CACHE.get("__all__")
         if hit and now - hit[0] < CACHE_TTL:
             return hit[1]
+        tids = [c[0] for c in CATS] + [s[0] for s in GAME_SUBS]
+        lists = []
+        # 16 个页面串行要 14s，并行压到 3~5s；每个线程独立请求，避免共用 Session
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=5) as ex:
+                lists = list(ex.map(self._fetch_cat_bare, tids))
+        except Exception as e:
+            _dbg("parallel fail", e)
+            lists = [self._fetch_cat_bare(t) for t in tids]
         merged, seen = [], set()
-        for tid, _ in CATS:
-            for r in self._fetch_cat(tid):
+        for rooms in lists:
+            for r in rooms:
                 if r["rid"] in seen:
                     continue
                 seen.add(r["rid"])
@@ -289,7 +332,12 @@ class Spider(_Base):
                     {"n": "默认", "v": "default"},
                     {"n": "人气", "v": "hot"},
                 ],
-            }]
+            }],
+            "4_103": [{
+                "key": "sub",
+                "name": "游戏分类",
+                "value": [{"n": "全部", "v": ""}] + [{"n": n, "v": i} for i, n in GAME_SUBS],
+            }],
         }
         return {"class": classes, "filters": filters}
 
@@ -321,10 +369,15 @@ class Spider(_Base):
         except Exception:
             pg = 1
         sort = ""
+        sub = ""
         if isinstance(extend, dict):
             sort = extend.get("sort", "")
+            sub = extend.get("sub", "")
         if tid == "all":
             rooms = self._all_rooms()
+        elif tid == "4_103" and sub:
+            # 游戏二级分类（王者荣耀/英雄联盟等）
+            rooms = self._fetch_cat(sub)
         else:
             rooms = self._fetch_cat(tid if tid in CAT_NAMES else "4_103")
         rooms = self._sorted(rooms, sort)
