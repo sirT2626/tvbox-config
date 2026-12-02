@@ -44,7 +44,8 @@ PAGE_SIZE = 20
 LIST_SIZE = 30
 CACHE_TTL = 180
 
-# 分类参数实测值（moduleId, biz, subBiz），来自各分类页的 pageInfo
+# 分类参数实测值（moduleId, biz, subBiz）
+# YY 顶层有三组：parentId=1 娱乐 / 2 游戏 / 3 其他，这里合并常用的
 AREAS = [
     ("音乐", "308", "sing", "idx"),
     ("脱口秀", "328", "talk", "idx"),
@@ -52,6 +53,8 @@ AREAS = [
     ("颜值", "449237", "pretty", "idx"),
     ("户外", "1872", "red", "idx"),
     ("喊麦", "322", "mc", "idx"),
+    ("王者荣耀", "1180", "game", "idx"),
+    ("猜你喜欢", "1924", "other", "nice"),
 ]
 AREA_MAP = {a[0]: a for a in AREAS}
 
