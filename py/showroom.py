@@ -6,9 +6,10 @@ Showroom（日本）直播 — CatVod / TVBox 爬虫
   目录  GET https://www.showroom-live.com/api/live/onlives
         一次返回 20 个分组（Popularity / Idol / Karaoke ...），约 800 个房间
         房间字段：room_id / room_url_key / main_name / genre_name / view_num / image
-                  streaming_url_list（type=hls，URL 直接可用）
+                  streaming_url_list —— 注意这里只有 hls quality=100（低清 _ll）
   流    GET https://www.showroom-live.com/api/live/streaming_url?room_id=<id>&abr_available=1
-        → streaming_url_list：hls_all / hls(quality 1000/200/100) / webrtc
+        → streaming_url_list：hls_all(自适应) / hls quality 1000(原始 ss) / 200(中 mm) / 100(低 ll) / webrtc
+        原始画质只能在 streaming_url 拿，onlives 里那条是最低清
 
 重要：CDN（showroom-txlive.com）有地区限制，非日本 IP 拉流会 403。
       WebRTC 那条 TVBox 播放不了，这里只用 HLS。
@@ -231,21 +232,28 @@ class Spider(_Base):
             "vod_remarks": ("%s 人" % r["view"]) if r.get("view") else "直播中",
             "vod_content": content,
             "vod_play_from": "Showroom",
-            "vod_play_url": "HLS$" + rid,
+            "vod_play_url": "原画$" + rid,
         }
         return {"list": [video]}
 
     def playerContent(self, flag, id, vipFlags):
         rid = str(id or "").strip()
-        # 列表里缓存了 hls，优先用；没有再问 streaming_url
-        url = (self._find(rid) or {}).get("hls", "")
-        if not url:
-            j = self._get_json("/api/live/streaming_url",
-                               params={"room_id": rid, "abr_available": "1"})
-            for x in (j.get("streaming_url_list") or []):
-                if _text(x.get("type")) == "hls" and x.get("url"):
-                    url = _text(x.get("url"))
-                    break
+        # onlives 里的 hls 是最低清（_ll），必须问 streaming_url 拿原始画质
+        j = self._get_json("/api/live/streaming_url",
+                           params={"room_id": rid, "abr_available": "1"})
+        hls, alls = [], ""
+        for x in (j.get("streaming_url_list") or []):
+            u = _text(x.get("url"))
+            t = _text(x.get("type"))
+            if not u:
+                continue
+            if t == "hls":
+                hls.append((_num(x.get("quality")), u))
+            elif t == "hls_all" and not alls:
+                alls = u
+        # quality: 1000=原始(ss) / 200=中(mm) / 100=低(ll)
+        hls.sort(key=lambda x: x[0], reverse=True)
+        url = hls[0][1] if hls else (alls or (self._find(rid) or {}).get("hls", ""))
         if not url:
             return {"parse": 0, "playUrl": "", "url": "", "header": ""}
         header = {"User-Agent": UA, "Referer": SITE + "/"}
