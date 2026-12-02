@@ -2,27 +2,30 @@
 """
 抖音直播 — CatVod / TVBox 爬虫
 
-数据来源（都是 SSR 直出，不需要 a_bogus 签名）：
-  分类页  https://live.douyin.com/categorynew/4_103
-  详情页  https://live.douyin.com/<web_rid>
-  页面里的房间对象结构：
+为什么不用官方列表接口：
+    live.douyin.com/webcast/web/partition/detail/room/ 需要 a_bogus 签名，
+    带 cookie 也返回 444（X-TT-System-Error: 3），纯 Python 没法稳定生成。
+    所以走 SSR 页面直出：
+      分类页  https://live.douyin.com/categorynew/4_103
+      详情页  https://live.douyin.com/<web_rid>
+    页面里房间对象结构：
       {"title":"...","cover":{"url_list":["..."]},"stream_url":{
           "flv_pull_url":{...},"hls_pull_url_map":{"FULL_HD1":"...m3u8",...}},
-       ...,"web_rid":"123456"}
-  所以列表页就能拿到 房间号 / 标题 / 封面 / m3u8，播放不必再请求。
+       ...,"web_rid":"123456","user_count_str":"2296"}
 
-说明：
-  1. 分类页无分页（?offset= 会让 SSR 不吐数据），每个分类约 15~17 个房间。
-  2. 抖音搜索接口要签名，这里只支持「输入房间号直达」：
-     搜索框输入 5~20 位纯数字，按房间号返回；输入其它词返回空。
-  3. 流地址带 expire 签名，列表页拿到的 hls 有时效；
-     playerContent 会优先用缓存的，失败再重新抓详情页换新地址。
+能力：
+    · 分类：全部（8 类聚合去重）+ 聊天/音乐/游戏/二次元/舞蹈/文化/生活/运动
+    · 列表：本地分页（每页 20），解决分类页不能 offset 的问题
+    · 排序：默认 / 人气（解析「2万+」这类文案）
+    · 详情：补主播名、在线人数、HLS + FLV 双线路
+    · 搜索：纯数字按房间号直达；其它词在当前聚合列表里按标题/主播名过滤
+    · 缓存：列表 5 分钟内复用，避免重复抓 1.5MB 页面
 """
 import sys
 import re
 import json
+import time
 import base64
-import urllib.parse
 
 sys.path.append('..')
 try:
@@ -42,7 +45,6 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 DEBUG = True
 
-# 分类 id 来自页面导航 /categorynew/<id>
 CATS = [
     ("4_101", "聊天"),
     ("4_102", "音乐"),
@@ -54,6 +56,8 @@ CATS = [
     ("4_108", "运动"),
 ]
 CAT_NAMES = dict(CATS)
+PAGE_SIZE = 20
+CACHE_TTL = 300
 
 
 def _dbg(*a):
@@ -73,6 +77,23 @@ def _clean(s):
     return s.strip()
 
 
+def _num(s):
+    """把「2296」「2万+」「1.2w」解析成整数，用于人气排序"""
+    if not s:
+        return 0
+    s = str(s).strip().replace('+', '').replace(',', '')
+    try:
+        if '亿' in s:
+            return int(float(s.replace('亿', '')) * 100000000)
+        if '万' in s:
+            return int(float(s.replace('万', '')) * 10000)
+        if 'w' in s.lower():
+            return int(float(s.lower().replace('w', '')) * 10000)
+        return int(float(s))
+    except Exception:
+        return 0
+
+
 def _b64e(s):
     return base64.urlsafe_b64encode(str(s).encode('utf-8')).decode('ascii').rstrip('=')
 
@@ -86,8 +107,8 @@ def _b64d(s):
         return ""
 
 
-def _pack(rid, title, cover, hls):
-    obj = {"r": rid, "t": title, "c": cover, "h": hls}
+def _pack(rid, title, cover, hls, flv=""):
+    obj = {"r": rid, "t": title, "c": cover, "h": hls, "f": flv}
     return _b64e(json.dumps(obj, ensure_ascii=False, separators=(',', ':')))
 
 
@@ -99,6 +120,8 @@ def _unpack(vid):
 
 
 class Spider(_Base):
+    _CACHE = {}
+
     def getName(self):
         return "抖音直播"
 
@@ -116,36 +139,39 @@ class Spider(_Base):
         _dbg("init ok")
 
     # ---------- 网络 ----------
-    def _get(self, url, timeout=15):
+    def _get(self, url, timeout=15, retry=1):
         if self.s is None:
             return ""
-        try:
-            r = self.s.get(url, timeout=timeout, verify=False, allow_redirects=True)
-            if r.status_code != 200:
-                _dbg("http", r.status_code, url)
-                return ""
-            r.encoding = 'utf-8'
-            return r.text or ""
-        except Exception as e:
-            _dbg("err", e, url)
-            return ""
+        last = ""
+        for i in range(retry + 1):
+            try:
+                r = self.s.get(url, timeout=timeout, verify=False, allow_redirects=True)
+                if r.status_code == 200:
+                    r.encoding = 'utf-8'
+                    return r.text or ""
+                last = "http %s" % r.status_code
+            except Exception as e:
+                last = str(e)
+            if i < retry:
+                time.sleep(0.4)
+        _dbg("get fail", last, url)
+        return ""
 
     # ---------- 解析 ----------
     @staticmethod
     def _norm(html):
-        """把页面里多层转义的引号还原，方便统一正则"""
+        """还原页面里多层转义的引号，统一成正则好处理的形式"""
         if not html:
             return ""
-        h = html.replace('\\\\"', '"').replace('\\"', '"')
-        return h
+        return html.replace('\\\\"', '"').replace('\\"', '"')
 
     @classmethod
     def _rooms(cls, html):
-        """从分类页/详情页提取房间：rid / title / cover / hls
+        """从分类页/详情页提取房间
 
         房间对象以 {"title":"..","cover":{"url_list":[".."]} 开头，
-        中间隔着 stream_url 等一大堆字段（1 万~2 万字符）才到 web_rid，
-        所以按「下一个房间起点」切段，而不是按固定窗口回溯。
+        中间隔着 stream_url 等字段（1~2 万字符）才到 web_rid，
+        所以按「下一个房间起点」切段，避免跨对象误配。
         """
         h = cls._norm(html)
         out = []
@@ -166,7 +192,7 @@ class Spider(_Base):
             rid = rm.group(1)
             if rid in seen:
                 continue
-            hls = ""
+            hls, flv = "", ""
             hm = re.search(
                 r'"hls_pull_url_map"\s*:\s*\{[^{}]*?"(?:FULL_HD1|HD1|SD2|SD1)"\s*:\s*"([^"]+?\.m3u8[^"]*)"',
                 seg)
@@ -176,13 +202,21 @@ class Spider(_Base):
                 hm = re.search(r'"hls_pull_url"\s*:\s*"([^"]+?\.m3u8[^"]*)"', seg)
                 if hm:
                     hls = _clean(hm.group(1))
+            fm = re.search(
+                r'"flv_pull_url"\s*:\s*\{[^{}]*?"(?:FULL_HD1|HD1|SD1|SD2)"\s*:\s*"([^"]+?\.flv[^"]*)"',
+                seg)
+            if fm:
+                flv = _clean(fm.group(1))
+            us = re.search(r'"user_count_str"\s*:\s*"([^"]{1,20})"', seg)
+            users = us.group(1).strip() if us else ""
             seen.add(rid)
-            out.append({"rid": rid, "title": title, "cover": cover, "hls": hls})
+            out.append({"rid": rid, "title": title, "cover": cover,
+                        "hls": hls, "flv": flv, "users": users})
         return out
 
     @classmethod
-    def _detail(cls, html, rid):
-        """详情页补充：主播名、在线人数、最新 hls"""
+    def _detail(cls, html):
+        """详情页补充：主播名、在线人数、HLS/FLV 最新地址"""
         h = cls._norm(html)
         nick = ""
         nm = re.search(r'"owner"\s*:\s*\{[^{}]*?"nickname"\s*:\s*"([^"]{1,60})"', h)
@@ -194,51 +228,113 @@ class Spider(_Base):
         um = re.search(r'"user_count_str"\s*:\s*"([^"]{1,20})"', h)
         if um:
             users = um.group(1).strip()
-        hls = ""
+        hls, flv = "", ""
         for pat in (r'"hls_pull_url"\s*:\s*"([^"]+?\.m3u8[^"]*)"',
                     r'"hls_pull_url_map"\s*:\s*\{[^{}]*?"(?:FULL_HD1|HD1)"\s*:\s*"([^"]+?\.m3u8[^"]*)"'):
             hm = re.search(pat, h)
             if hm:
                 hls = _clean(hm.group(1))
                 break
-        live = bool(re.search(r'"status"\s*:\s*2\b', h)) or bool(hls)
-        return {"nick": nick, "users": users, "hls": hls, "live": live}
+        fm = re.search(r'"flv_pull_url"\s*:\s*\{[^{}]*?"(?:FULL_HD1|HD1)"\s*:\s*"([^"]+?\.flv[^"]*)"', h)
+        if fm:
+            flv = _clean(fm.group(1))
+        return {"nick": nick, "users": users, "hls": hls, "flv": flv, "live": bool(hls or flv)}
+
+    # ---------- 聚合与缓存 ----------
+    def _fetch_cat(self, tid):
+        now = time.time()
+        hit = self._CACHE.get(tid)
+        if hit and now - hit[0] < CACHE_TTL:
+            return hit[1]
+        url = SITE + "/categorynew/" + tid
+        rooms = self._rooms(self._get(url, retry=1))
+        if not rooms:
+            # 分类页偶发空数据时退回通用分类
+            rooms = self._rooms(self._get(SITE + "/category/1", retry=1))
+        if rooms:
+            self._CACHE[tid] = (now, rooms)
+        return rooms
+
+    def _all_rooms(self):
+        now = time.time()
+        hit = self._CACHE.get("__all__")
+        if hit and now - hit[0] < CACHE_TTL:
+            return hit[1]
+        merged, seen = [], set()
+        for tid, _ in CATS:
+            for r in self._fetch_cat(tid):
+                if r["rid"] in seen:
+                    continue
+                seen.add(r["rid"])
+                merged.append(r)
+        if merged:
+            self._CACHE["__all__"] = (now, merged)
+        return merged
+
+    @staticmethod
+    def _sorted(rooms, sort):
+        if sort == "hot":
+            return sorted(rooms, key=lambda x: _num(x.get("users")), reverse=True)
+        return rooms
 
     # ---------- TVBox 接口 ----------
     def homeContent(self, filter):
-        classes = [{"type_id": k, "type_name": v} for k, v in CATS]
-        return {"class": classes, "filters": {}}
+        classes = [{"type_id": "all", "type_name": "全部直播"}]
+        classes += [{"type_id": k, "type_name": v} for k, v in CATS]
+        filters = {
+            "all": [{
+                "key": "sort",
+                "name": "排序",
+                "value": [
+                    {"n": "默认", "v": "default"},
+                    {"n": "人气", "v": "hot"},
+                ],
+            }]
+        }
+        return {"class": classes, "filters": filters}
 
     def homeVideoContent(self):
-        tid = "4_103"
-        rooms = self._rooms(self._get(SITE + "/categorynew/" + tid))
+        # 首页只取一个分类，避免首屏等 8 个分类聚合（约 8s）
+        rooms = self._sorted(self._fetch_cat("4_103"), "hot")
         if not rooms:
-            rooms = self._rooms(self._get(SITE + "/category/1"))
-        return {"list": [self._card(r, tid) for r in rooms[:20]]}
+            rooms = self._sorted(self._all_rooms(), "hot")
+        return {"list": [self._card(r, "all") for r in rooms[:20]]}
 
     @staticmethod
-    def _card(r, tid):
+    def _card(r, tid=""):
         title = r.get("title") or ("抖音房间 " + r.get("rid", ""))
+        users = r.get("users", "")
+        remarks = ("%s 人在看" % users) if users else ("直播中" if r.get("hls") else "")
         return {
-            "vod_id": _pack(r.get("rid", ""), title, r.get("cover", ""), r.get("hls", "")),
+            "vod_id": _pack(r.get("rid", ""), title, r.get("cover", ""),
+                            r.get("hls", ""), r.get("flv", "")),
             "vod_name": title,
             "vod_pic": r.get("cover", ""),
-            "vod_remarks": "直播中" if r.get("hls") else "",
+            "vod_remarks": remarks,
             "vod_content": "抖音直播间 " + r.get("rid", ""),
             "type_id": tid,
         }
 
     def categoryContent(self, tid, pg, filter, extend):
-        pg = int(pg or 1)
-        if pg > 1:
-            # 分类页没有可用分页，第 2 页起直接返回空，避免壳无限翻页
-            return {"list": [], "page": pg, "pagecount": 1, "limit": 0, "total": 0}
-        url = SITE + "/categorynew/" + (tid if tid in CAT_NAMES else "4_103")
-        rooms = self._rooms(self._get(url))
-        if not rooms:
-            rooms = self._rooms(self._get(SITE + "/category/1"))
-        vod = [self._card(r, tid) for r in rooms]
-        return {"list": vod, "page": 1, "pagecount": 1, "limit": len(vod), "total": len(vod)}
+        try:
+            pg = int(pg or 1)
+        except Exception:
+            pg = 1
+        sort = ""
+        if isinstance(extend, dict):
+            sort = extend.get("sort", "")
+        if tid == "all":
+            rooms = self._all_rooms()
+        else:
+            rooms = self._fetch_cat(tid if tid in CAT_NAMES else "4_103")
+        rooms = self._sorted(rooms, sort)
+        total = len(rooms)
+        start = (pg - 1) * PAGE_SIZE
+        page = rooms[start:start + PAGE_SIZE] if start < total else []
+        pagecount = (total + PAGE_SIZE - 1) // PAGE_SIZE if total else 1
+        vod = [self._card(r, tid) for r in page]
+        return {"list": vod, "page": pg, "pagecount": pagecount,
+                "limit": PAGE_SIZE, "total": total}
 
     def detailContent(self, ids):
         vid = ids[0] if isinstance(ids, list) and ids else str(ids)
@@ -247,21 +343,31 @@ class Spider(_Base):
         title = info.get("t", "") or ("抖音房间 " + rid)
         cover = info.get("c", "")
         hls = info.get("h", "")
+        flv = info.get("f", "")
         nick, users = "", ""
         if rid:
-            d = self._detail(self._get(SITE + "/" + rid), rid)
+            d = self._detail(self._get(SITE + "/" + rid, retry=1))
             if d.get("nick"):
                 nick = d["nick"]
             if d.get("users"):
                 users = d["users"]
             if d.get("hls"):
                 hls = d["hls"]
+            if d.get("flv"):
+                flv = d["flv"]
         name = title
         if nick and nick not in title:
             name = "%s · %s" % (nick, title)
         remarks = "直播中"
         if users:
             remarks = "%s 人在看" % users
+        lines = []
+        if hls:
+            lines.append("HLS$" + _pack(rid, title, cover, hls, flv))
+        if flv:
+            lines.append("FLV$" + _pack(rid, title, cover, hls, flv))
+        if not lines:
+            lines.append("直播$" + vid)
         video = {
             "vod_id": vid,
             "vod_name": name,
@@ -269,7 +375,7 @@ class Spider(_Base):
             "vod_remarks": remarks,
             "vod_content": "抖音直播间 %s\n主播：%s\n在线：%s" % (rid, nick or "-", users or "-"),
             "vod_play_from": "抖音直播",
-            "vod_play_url": "直播$" + vid,
+            "vod_play_url": "#".join(lines),
         }
         return {"list": [video]}
 
@@ -277,35 +383,36 @@ class Spider(_Base):
         info = _unpack(id)
         rid = info.get("r", "")
         hls = info.get("h", "")
-        # 列表页缓存的地址可能过期，重新抓一次详情页
+        flv = info.get("f", "")
+        # 列表页缓存的地址可能过期，播放前重新抓详情页换新签名
         if rid:
-            d = self._detail(self._get(SITE + "/" + rid), rid)
+            d = self._detail(self._get(SITE + "/" + rid, retry=1))
             if d.get("hls"):
                 hls = d["hls"]
-        if not hls:
+            if d.get("flv"):
+                flv = d["flv"]
+        url = flv if (str(flag).upper() == "FLV" and flv) else (hls or flv)
+        if not url:
             return {"parse": 0, "playUrl": "", "url": "", "header": ""}
-        header = {
-            "User-Agent": UA,
-            "Referer": SITE + "/",
-            "Origin": SITE,
-        }
-        return {"parse": 0, "playUrl": "", "url": hls, "header": json.dumps(header)}
+        header = {"User-Agent": UA, "Referer": SITE + "/", "Origin": SITE}
+        return {"parse": 0, "playUrl": "", "url": url, "header": json.dumps(header)}
 
     def searchContent(self, key, quick, pg="1"):
         k = (key or "").strip()
-        if not re.fullmatch(r"\d{5,20}", k):
-            # 抖音搜索接口需要签名，这里只支持房间号直达
-            return {"list": [], "msg": "请输入抖音直播间房间号（纯数字）"}
-        title = "抖音房间 " + k
-        hls = ""
-        cover = ""
-        d = self._detail(self._get(SITE + "/" + k), k)
-        if d.get("hls"):
-            hls = d["hls"]
-        if d.get("nick"):
-            title = "%s · %s" % (d["nick"], k)
-        r = {"rid": k, "title": title, "cover": cover, "hls": hls}
-        return {"list": [self._card(r, "search")]}
+        # 1) 纯数字：按房间号直达
+        if re.fullmatch(r"\d{5,20}", k):
+            d = self._detail(self._get(SITE + "/" + k, retry=1))
+            title = ("%s · %s" % (d["nick"], k)) if d.get("nick") else ("抖音房间 " + k)
+            r = {"rid": k, "title": title, "cover": "", "hls": d.get("hls", ""),
+                 "flv": d.get("flv", ""), "users": d.get("users", "")}
+            return {"list": [self._card(r, "search")]}
+        # 2) 其它词：在聚合列表里按标题/主播名本地过滤
+        kw = k.lower()
+        hit = [r for r in self._all_rooms()
+               if kw in (r.get("title") or "").lower()
+               or kw in (r.get("users") or "").lower()
+               or kw in (r.get("rid") or "")]
+        return {"list": [self._card(r, "search") for r in hit[:60]]}
 
     def localProxy(self, param):
         return None
