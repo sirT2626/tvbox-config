@@ -325,19 +325,8 @@ class Spider(_Base):
 
     # ---------- TVBox 接口 ----------
     def homeContent(self, filter):
-        # 只保留「全部直播」，其余分类不再展示（用户要求）
-        classes = [{"type_id": "all", "type_name": "全部直播"}]
-        filters = {
-            "all": [{
-                "key": "sort",
-                "name": "排序",
-                "value": [
-                    {"n": "默认", "v": "default"},
-                    {"n": "人气", "v": "hot"},
-                ],
-            }],
-        }
-        return {"class": classes, "filters": filters}
+        # 只有「全部直播」一个分类，不给筛选，列表固定按观看人数降序
+        return {"class": [{"type_id": "all", "type_name": "全部直播"}], "filters": {}}
 
     def homeVideoContent(self):
         # 首页只取一个分类，避免首屏等 8 个分类聚合（约 8s）
@@ -366,11 +355,8 @@ class Spider(_Base):
             pg = int(pg or 1)
         except Exception:
             pg = 1
-        sort = ""
-        if isinstance(extend, dict):
-            sort = extend.get("sort", "")
-        # 只保留「全部直播」，任何 tid 都按全部处理（兼容旧配置/缓存）
-        rooms = self._sorted(self._all_rooms(), sort)
+        # 只保留「全部直播」，固定按观看人数（user_count_str）降序
+        rooms = self._sorted(self._all_rooms(), "hot")
         total = len(rooms)
         start = (pg - 1) * PAGE_SIZE
         page = rooms[start:start + PAGE_SIZE] if start < total else []
