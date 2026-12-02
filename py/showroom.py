@@ -251,9 +251,10 @@ class Spider(_Base):
                 hls.append((_num(x.get("quality")), u))
             elif t == "hls_all" and not alls:
                 alls = u
-        # quality: 1000=原始(ss) / 200=中(mm) / 100=低(ll)
+        # 优先 hls_all（自适应码率，标准分片，播放器兼容性最好）
+        # 退而求其次才用固定清晰度：1000=原始(ss) / 200=中(mm) / 100=低(ll)
         hls.sort(key=lambda x: x[0], reverse=True)
-        url = hls[0][1] if hls else (alls or (self._find(rid) or {}).get("hls", ""))
+        url = alls or (hls[0][1] if hls else (self._find(rid) or {}).get("hls", ""))
         if not url:
             return {"parse": 0, "playUrl": "", "url": "", "header": ""}
         header = {"User-Agent": UA, "Referer": SITE + "/"}
