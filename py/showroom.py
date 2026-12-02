@@ -232,12 +232,17 @@ class Spider(_Base):
             "vod_remarks": ("%s 人" % r["view"]) if r.get("view") else "直播中",
             "vod_content": content,
             "vod_play_from": "Showroom",
-            "vod_play_url": "原画$" + rid,
+            "vod_play_url": "原画$%s|ss#自适应$%s|all" % (rid, rid),
         }
         return {"list": [video]}
 
     def playerContent(self, flag, id, vipFlags):
-        rid = str(id or "").strip()
+        raw = str(id or "").strip()
+        mode = "ss"
+        if "|" in raw:
+            rid, mode = raw.split("|", 1)
+        else:
+            rid = raw
         # onlives 里的 hls 是最低清（_ll），必须问 streaming_url 拿原始画质
         j = self._get_json("/api/live/streaming_url",
                            params={"room_id": rid, "abr_available": "1"})
@@ -251,10 +256,16 @@ class Spider(_Base):
                 hls.append((_num(x.get("quality")), u))
             elif t == "hls_all" and not alls:
                 alls = u
-        # 优先 hls_all（自适应码率，标准分片，播放器兼容性最好）
-        # 退而求其次才用固定清晰度：1000=原始(ss) / 200=中(mm) / 100=低(ll)
+        # 原画线路用固定清晰度的 media playlist（_ss，标准分片）
+        # 自适应线路用 hls_all（master playlist，部分播放器可能不认）
         hls.sort(key=lambda x: x[0], reverse=True)
-        url = alls or (hls[0][1] if hls else (self._find(rid) or {}).get("hls", ""))
+        best = hls[0][1] if hls else ""
+        if mode == "all":
+            url = alls or best
+        else:
+            url = best or alls
+        if not url:
+            url = (self._find(rid) or {}).get("hls", "")
         if not url:
             return {"parse": 0, "playUrl": "", "url": "", "header": ""}
         header = {"User-Agent": UA, "Referer": SITE + "/"}
