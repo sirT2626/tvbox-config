@@ -132,7 +132,6 @@ def _unpack(vid):
 
 class Spider(_Base):
     _CACHE = {}
-    _PAGE_SEEN = {}
 
     def getName(self):
         return "抖音直播"
@@ -326,8 +325,8 @@ class Spider(_Base):
 
     # ---------- TVBox 接口 ----------
     def homeContent(self, filter):
+        # 只保留「全部直播」，其余分类不再展示（用户要求）
         classes = [{"type_id": "all", "type_name": "全部直播"}]
-        classes += [{"type_id": k, "type_name": v} for k, v in CATS]
         filters = {
             "all": [{
                 "key": "sort",
@@ -336,11 +335,6 @@ class Spider(_Base):
                     {"n": "默认", "v": "default"},
                     {"n": "人气", "v": "hot"},
                 ],
-            }],
-            "4_103": [{
-                "key": "sub",
-                "name": "游戏分类",
-                "value": [{"n": "全部", "v": ""}] + [{"n": n, "v": i} for i, n in GAME_SUBS],
             }],
         }
         return {"class": classes, "filters": filters}
@@ -373,50 +367,16 @@ class Spider(_Base):
         except Exception:
             pg = 1
         sort = ""
-        sub = ""
         if isinstance(extend, dict):
             sort = extend.get("sort", "")
-            sub = extend.get("sub", "")
-        if tid == "all":
-            # 「全部」= 各分类首屏聚合，总量固定，本地分页
-            rooms = self._all_rooms()
-            total = len(rooms)
-            start = (pg - 1) * PAGE_SIZE
-            page = rooms[start:start + PAGE_SIZE] if start < total else []
-            pagecount = (total + PAGE_SIZE - 1) // PAGE_SIZE if total else 1
-            return {"list": [self._card(r, tid) for r in page], "page": pg,
-                    "pagecount": pagecount, "limit": PAGE_SIZE, "total": total}
-
-        real_tid = sub if (tid == "4_103" and sub) else (tid if tid in CAT_NAMES else "4_103")
-        # 单分类走官网 offset 真分页：offset=0/15/30...，每页约 15 个
-        offset = (pg - 1) * 15
-        # offset 翻页相邻页会重叠 2~3 个，这里做跨页去重，避免「翻页内容一样」
-        if pg <= 1:
-            self._PAGE_SEEN[real_tid] = set()
-        seen = self._PAGE_SEEN.setdefault(real_tid, set())
-        rooms = self._fetch_cat(real_tid, offset)
-        fresh, got = [], set()
-        for r in rooms:
-            if r["rid"] not in seen and r["rid"] not in got:
-                got.add(r["rid"])
-                fresh.append(r)
-        # 本页去重后太少就顺手补下一页，保证每页有货
-        extra = offset + 15
-        tries = 0
-        while len(fresh) < 10 and tries < 2:
-            for r in self._fetch_cat(real_tid, extra):
-                if r["rid"] not in seen and r["rid"] not in got:
-                    got.add(r["rid"])
-                    fresh.append(r)
-            extra += 15
-            tries += 1
-        seen.update(got)
-        rooms = self._sorted(fresh, sort)
-        vod = [self._card(r, tid) for r in rooms]
-        # 本页还有货就允许多翻一页，翻到空页即停
-        pagecount = pg + 1 if len(rooms) >= 10 else pg
-        return {"list": vod, "page": pg, "pagecount": pagecount,
-                "limit": len(vod), "total": 0}
+        # 只保留「全部直播」，任何 tid 都按全部处理（兼容旧配置/缓存）
+        rooms = self._sorted(self._all_rooms(), sort)
+        total = len(rooms)
+        start = (pg - 1) * PAGE_SIZE
+        page = rooms[start:start + PAGE_SIZE] if start < total else []
+        pagecount = (total + PAGE_SIZE - 1) // PAGE_SIZE if total else 1
+        return {"list": [self._card(r, "all") for r in page], "page": pg,
+                "pagecount": pagecount, "limit": PAGE_SIZE, "total": total}
 
     def detailContent(self, ids):
         vid = ids[0] if isinstance(ids, list) and ids else str(ids)
@@ -444,12 +404,9 @@ class Spider(_Base):
         if users:
             remarks = "%s 人在看" % users
         lines = []
-        # FLV 放第一条：直播流没有总时长，播放器显示 0；
-        # HLS 是 master playlist（只有 STREAM-INF 没有分片），部分播放器会当成点播一直累加时长
+        # 只用 FLV：直播流无总时长，播放器显示 0；HLS 是 master playlist，会当时点播累加时长
         if flv:
             lines.append("FLV$" + _pack(rid, title, cover, hls, flv))
-        if hls:
-            lines.append("HLS$" + _pack(rid, title, cover, hls, flv))
         if not lines:
             lines.append("直播$" + vid)
         video = {
@@ -475,12 +432,8 @@ class Spider(_Base):
                 hls = d["hls"]
             if d.get("flv"):
                 flv = d["flv"]
-        flag_up = str(flag).upper()
-        if flag_up == "HLS":
-            url = hls or flv
-        else:
-            # 默认 FLV：纯直播流，播放器总时长为 0，不会像 HLS master 那样越播越长
-            url = flv or hls
+        # 只用 FLV（用户要求），FLV 缺失时不回退 HLS
+        url = flv
         if not url:
             return {"parse": 0, "playUrl": "", "url": "", "header": ""}
         header = {"User-Agent": UA, "Referer": SITE + "/", "Origin": SITE}
