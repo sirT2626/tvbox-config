@@ -91,9 +91,9 @@ HEADER_AS_JSON = True
 
 CAT_CN = {
     'ind': '综合', 'music': '音乐', 'talk': '聊天', 'game': '游戏',
-    'sports': '体育', 'etc': '其他', 'adt': '广告',
+    'sports': '体育', 'etc': '其他',
 }
-CAT_ORDER = ['ind', 'music', 'talk', 'game', 'sports', 'etc', 'adt']
+CAT_ORDER = ['ind', 'music', 'talk', 'game', 'sports', 'etc']
 
 UID_RE = re.compile(r'^[A-Za-z0-9_]{1,64}(?:@[A-Za-z0-9_]{2,16})?$')
 TAG_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
@@ -265,6 +265,9 @@ class Spider(_BaseSpider):
         if not uid or not UID_RE.match(uid):
             return None
         cat = _s(item.get('category'))
+        # 平台的 adt 是推广/广告位，不单独成类，归到"其他"，分类行不再出现"广告"
+        if cat == 'adt':
+            cat = 'etc'
         return {
             'uid': uid,
             'nick': _s(item.get('userNick')) or uid,
@@ -522,25 +525,10 @@ class Spider(_BaseSpider):
         classes = [
             {'type_id': 'all', 'type_name': '📺 全部'},
             {'type_id': 'adult', 'type_name': '🔞 19+'},
-            {'type_id': 'pw', 'type_name': '🔐 密码房'},
         ]
         cats = [{'n': '全部', 'v': 'all'}] + [{'n': CAT_CN.get(c, c), 'v': c} for c in CAT_ORDER]
-        flt = [
-            {'key': 'cat', 'name': '分类', 'value': cats},
-            {'key': 'sort', 'name': '排序', 'value': [
-                {'n': '观众量 ↓', 'v': 'user'},
-                {'n': '热度 ↓', 'v': 'score'},
-                {'n': '关注 ↓', 'v': 'bookmark'},
-                {'n': '开播时间 ↓', 'v': 'new'},
-            ]},
-            {'key': 'tag', 'name': '只看', 'value': [
-                {'n': '不限', 'v': 'all'},
-                {'n': '免费', 'v': 'free'},
-                {'n': '粉丝房', 'v': 'fan'},
-                {'n': '19+', 'v': 'adult'},
-                {'n': '密码房', 'v': 'pw'},
-            ]},
-        ]
+        # 只保留一级分类这一行，排序固定按热度
+        flt = [{'key': 'cat', 'name': '分类', 'value': cats}]
         try:
             rooms = sorted(self._catalog(), key=lambda x: -x['users'])[:20]
             lst = [self._card(r) for r in rooms]
@@ -596,37 +584,20 @@ class Spider(_BaseSpider):
         tid = _s(tid) or 'all'
         ext = self._ext_dict(extend)
 
-        tag = _s(ext.get('tag')) or 'all'
-        if tid == 'adult':
-            tag = 'adult'
-        elif tid == 'pw':
-            tag = 'pw'
+        want_adult = tid == 'adult'
 
-        # 只有 19+ 分类要拉补充名单；普通分类保持只走官方，少一次外部请求
-        rooms = list(self._catalog_all() if tag in ('adult', 'pw') else self._catalog())
+        # 只有 19+ 要拉补充名单；全部保持只走官方，少一次外部请求
+        rooms = list(self._catalog_all() if want_adult else self._catalog())
 
         cat = _s(ext.get('cat')) or 'all'
         if cat != 'all':
             rooms = [r for r in rooms if r['cat'] == cat]
 
-        if tag == 'adult':
+        if want_adult:
             rooms = [r for r in rooms if r['adult']]
-        elif tag == 'pw':
-            rooms = [r for r in rooms if r['pw']]
-        elif tag == 'free':
-            rooms = [r for r in rooms if not r['adult'] and not r['pw']]
-        elif tag == 'fan':
-            rooms = [r for r in rooms if r['type'] == 'fan']
 
-        sort = _s(ext.get('sort')) or 'user'
-        if sort == 'score':
-            rooms.sort(key=lambda x: -x['score'])
-        elif sort == 'bookmark':
-            rooms.sort(key=lambda x: -x['bookmark'])
-        elif sort == 'new':
-            rooms.sort(key=lambda x: x['start'], reverse=True)
-        else:
-            rooms.sort(key=lambda x: -x['users'])
+        # 固定按热度（totalScoreCnt）降序，并列时用在线人数收尾
+        rooms.sort(key=lambda x: (-x['score'], -x['users']))
 
         total = len(rooms)
         start = (pg - 1) * PAGE_SIZE
