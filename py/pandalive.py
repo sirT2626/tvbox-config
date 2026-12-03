@@ -593,6 +593,10 @@ class Spider(_BaseSpider):
 
         if want_adult:
             rooms = [r for r in rooms if r['adult']]
+            # 19+ 只留中转已签名的房间，播不了的直接不出现在列表里
+            rmap = self._relay_m3u()
+            if rmap:
+                rooms = [r for r in rooms if r['uid'] in rmap]
 
         # 固定按热度（totalScoreCnt）降序，并列时用在线人数收尾
         rooms.sort(key=lambda x: (-x['score'], -x['users']))
@@ -620,7 +624,12 @@ class Spider(_BaseSpider):
         prof = self._profile(uid)
         nick = meta.get('nick') or prof.get('nick') or uid
 
-        ladder, code = self._ladder(uid)
+        # 19+ 在无 Cookie 时官方必然回 needAdult，没必要白打一次 play
+        skip_official = bool(meta.get('adult')) and self._adult_mode() == 'relay'
+        if skip_official:
+            ladder, code = [], 'needAdult'
+        else:
+            ladder, code = self._ladder(uid)
         if ladder:
             eps = ['%s$%s:%d' % (x['label'], uid, x['h']) for x in ladder]
         else:
@@ -631,6 +640,9 @@ class Spider(_BaseSpider):
                 'castEnd': '已下播',
                 'mediaUnavailable': '暂无可用线路',
             }.get(code, '暂不可用:%s' % code)
+            if skip_official and code == 'needAdult':
+                # 中转不要 Cookie，这里只是它没收录这间房
+                tip = '中转未收录'
             eps = ['%s$%s:0' % (tip, uid)]
 
         # 官方拿不到地址（典型是 19+ 的 needAdult）时，用中转已签名地址兜底
@@ -638,7 +650,8 @@ class Spider(_BaseSpider):
         if not ladder and self._adult_mode() == 'relay':
             relay_url = self._relay_m3u().get(uid, '')
 
-        lines_from = ['PandaTV']
+        # 没走官方就不要挂 "PandaTV" 这个线路名，免得看起来像官方线路坏了
+        lines_from = ['PandaTV' if not skip_official else '19+']
         lines_url = ['#'.join(eps)]
         if relay_url:
             # 官方没给出地址时，把中转提到第一位，播放器自动起播就是能播的那条
@@ -661,6 +674,8 @@ class Spider(_BaseSpider):
             content.append('粉丝：%s' % (meta.get('fans') or prof.get('fans')))
         if meta.get('adult'):
             content.append('标记：19+（官方接口需成人认证 Cookie 才下发地址）')
+            if not ladder and not relay_url:
+                content.append('中转未收录该房间（当前约 27 个，定时批量生成），过一段时间再打开可能就有')
         if meta.get('pw'):
             content.append('标记：密码房（可在 extend 配置 "pw" 默认密码）')
         if prof.get('desc'):
@@ -675,7 +690,7 @@ class Spider(_BaseSpider):
             remarks.append('中转')
         else:
             remarks.append({
-                'needAdult': '需Cookie',
+                'needAdult': '未收录' if skip_official else '需Cookie',
                 'needLogin': '需登录',
                 'needPassword': '需密码',
                 'castEnd': '已下播',
@@ -725,6 +740,10 @@ class Spider(_BaseSpider):
                         if r and r['uid'].lower() not in seen:
                             seen.add(r['uid'].lower())
                             hit.append(r)
+        if self._adult_mode() == 'relay' and any(r['adult'] for r in hit):
+            rmap = self._relay_m3u()
+            if rmap:
+                hit = [r for r in hit if not r['adult'] or r['uid'] in rmap]
         return {'list': [self._card(r) for r in hit[:60]], 'page': 1}
 
     def playerContent(self, flag, id, vipFlags=None):
