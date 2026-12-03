@@ -90,10 +90,9 @@ DEBUG = False
 HEADER_AS_JSON = True
 
 CAT_CN = {
-    'ind': '综合', 'music': '音乐', 'talk': '聊天', 'game': '游戏',
-    'sports': '体育', 'etc': '其他',
+    'ind': '综合', 'music': '音乐', 'talk': '聊天', 'game': '游戏', 'etc': '其他',
 }
-CAT_ORDER = ['ind', 'music', 'talk', 'game', 'sports', 'etc']
+CAT_ORDER = ['ind', 'music', 'talk', 'game', 'etc']
 
 UID_RE = re.compile(r'^[A-Za-z0-9_]{1,64}(?:@[A-Za-z0-9_]{2,16})?$')
 TAG_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
@@ -265,8 +264,9 @@ class Spider(_BaseSpider):
         if not uid or not UID_RE.match(uid):
             return None
         cat = _s(item.get('category'))
-        # 平台的 adt 是推广/广告位，不单独成类，归到"其他"，分类行不再出现"广告"
-        if cat == 'adt':
+        # adt（推广/广告位）与 sports（数量极少）不单独成类，统一归到"其他"，
+        # 避免分类栏出现空栏或残值
+        if cat in ('adt', 'sports'):
             cat = 'etc'
         return {
             'uid': uid,
@@ -522,22 +522,17 @@ class Spider(_BaseSpider):
 
     # ------------------------------------------------------------ TVBox 接口
     def homeContent(self, filter=False):
-        classes = [
-            {'type_id': 'all', 'type_name': '📺 全部'},
-            {'type_id': 'adult', 'type_name': '🔞 19+'},
-        ]
-        cats = [{'n': '全部', 'v': 'all'}] + [{'n': CAT_CN.get(c, c), 'v': c} for c in CAT_ORDER]
-        # 只保留一级分类这一行，排序固定按热度
-        flt = [{'key': 'cat', 'name': '分类', 'value': cats}]
+        # 分类直接做成标题栏：全部 / 综合 / 音乐 / 聊天 / 游戏 / 体育 / 其他 / 19+
+        classes = [{'type_id': 'all', 'type_name': '📺 全部'}]
+        classes += [{'type_id': 'c_' + c, 'type_name': CAT_CN.get(c, c)} for c in CAT_ORDER]
+        classes.append({'type_id': 'adult', 'type_name': '🔞 19+'})
         try:
             rooms = sorted(self._catalog(), key=lambda x: -x['users'])[:20]
             lst = [self._card(r) for r in rooms]
         except Exception as e:
             _dbg('home err', e)
             lst = []
-        return {'class': classes,
-                'filters': {c['type_id']: flt for c in classes},
-                'list': lst}
+        return {'class': classes, 'filters': {}, 'list': lst}
 
     def homeVideoContent(self):
         try:
@@ -585,11 +580,14 @@ class Spider(_BaseSpider):
         ext = self._ext_dict(extend)
 
         want_adult = tid == 'adult'
+        if tid.startswith('c_'):
+            cat = tid[2:]
+        else:
+            cat = _s(ext.get('cat')) or 'all'
 
-        # 只有 19+ 要拉补充名单；全部保持只走官方，少一次外部请求
+        # 只有 19+ 要拉补充名单；其余分类只走官方，少一次外部请求
         rooms = list(self._catalog_all() if want_adult else self._catalog())
 
-        cat = _s(ext.get('cat')) or 'all'
         if cat != 'all':
             rooms = [r for r in rooms if r['cat'] == cat]
 
